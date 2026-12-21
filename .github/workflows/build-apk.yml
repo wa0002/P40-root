@@ -1,0 +1,109 @@
+# 用途：CI 上先用 Zig 交叉编译 C++ payload 产出 libghostlock.so，
+#       再用 Gradle 打出 app-debug.apk。
+#
+# 对应本地流程：
+#   python-zig.exe c++ ... -o payload/arm64-v8a/libghostlock.so <sources>
+#   ./gradlew :app:assembleDebug
+# CI 里 python-zig.exe 换成自带的 zig，无需本机 NDK。
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch: # 允许在 Actions 页面手动触发
+
+# 同一分支重复触发时取消上一次，避免排队
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Zig 版本；当前稳定版可写 0.17.1，保守可用 0.15.1
+  ZIG_VERSION: "0.15.1"
+  # payload 的输出 ABI 目录
+  PAYLOAD_ABI: arm64-v8a
+  # <sources> 所在目录（空格分隔）；按你仓库实际结构改
+  PAYLOAD_SRC_DIRS: "payload/src src"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ---------- 1. 安装 Zig（自带交叉编译 sysroot，无需 NDK） ----------
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      # ---------- 2. 交叉编译 payload -> payload/<abi>/libghostlock.so ----------
+      - name: Cross-compile libghostlock.so
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "payload/${PAYLOAD_ABI}"
+
+          # 收集源文件：先对目录做存在性判断，再用 -print0 规避空格/特殊字符
+          SRC=()
+          for d in ${PAYLOAD_SRC_DIRS}; do
+            [ -d "$d" ] || continue
+            while IFS= read -r -d '' f; do
+              SRC+=("$f")
+            done < <(find "$d" -type f \
+              \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' \
+                 -o -name '*.c'   -o -name '*.S' \) -print0)
+          done
+
+          if [ "${#SRC[@]}" -eq 0 ]; then
+            echo "::error::未找到 C/C++ 源文件，请检查 PAYLOAD_SRC_DIRS=$PAYLOAD_SRC_DIRS"
+            exit 1
+          fi
+
+          printf 'compiling %d source file(s):\n' "${#SRC[@]}"
+          printf '  %s\n' "${SRC[@]}"
+
+          # 关键：交叉编译成 Android arm64 可加载的动态库
+          #   -shared -fPIC : 生成 .so 必需（原命令的 -static 与 .so 互斥，已去掉）
+          #   -target       : 目标三元组，见正文说明 musl / android 的取舍
+          zig c++ \
+            -std=c++23 \
+            -target aarch64-linux-musl \
+            -O2 -fPIC -shared -pthread \
+            -o "payload/${PAYLOAD_ABI}/libghostlock.so" \
+            "${SRC[@]}"
+
+          file "payload/${PAYLOAD_ABI}/libghostlock.so"
+          ls -l "payload/${PAYLOAD_ABI}/libghostlock.so"
+
+      # ---------- 3. Java / Android 环境 ----------
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      # ---------- 4. 打 APK（payload/ 已被上一步生成，会一起打进包里） ----------
+      - name: Build debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Show APK
+        run: ls -l app/build/outputs/apk/debug/
+
+      # ---------- 5. 上传产物 ----------
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
